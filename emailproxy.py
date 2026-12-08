@@ -173,6 +173,7 @@ APP_ICON = b'''eNp1Uc9rE0EUfjM7u1nyq0m72aQxpnbTbFq0TbJNNkGkNpVKb2mxtgjWsqRJU+jaQ
 
 CENSOR_CREDENTIALS = True
 CENSOR_MESSAGE = b'[[ Credentials removed from proxy log ]]'  # replaces actual credentials; must be a byte-type string
+REDACT_CONTENT = False  # set by `--redact-content`: log message sizes rather than message content (see ContentRedactor)
 
 FROZEN_PACKAGE = getattr(sys, 'frozen', False) or '__compiled__' in globals()  # for pyinstaller/nuitka etc
 script_path = sys.executable if FROZEN_PACKAGE else str(os.path.realpath(__file__))
@@ -1541,6 +1542,189 @@ class SSLAsyncoreDispatcher(asyncore.dispatcher_with_send):
             super().handle_error()
 
 
+class ContentRedactor:
+    """Used instead of logging client<->server data directly once a session is authenticated, if `--redact-content` is
+    set. It is fed each client->server and server->client chunk, and returns the entries to log in its place: `bytes`
+    (logged unchanged) or `str` (a placeholder). SMTP commands and responses are logged unchanged, but message content
+    (DATA and BDAT payloads) is replaced by its size and Message-ID; all IMAP and POP data is replaced by its size"""
+
+    DATA_TERMINATOR = b'\r\n.\r\n'
+    DATA_TERMINATOR_LENGTH = len(DATA_TERMINATOR)
+    MAX_HEADER_BYTES = 65536  # how much of a message's header section to search for its Message-ID
+    MAX_LINE_BYTES = 4096  # longer lines cannot be commands or responses that we need to recognise
+    BDAT_MATCHER = re.compile(br'^BDAT[ \t]+(?P<size>\d+)(?P<last>[ \t]+LAST)?[ \t]*$', flags=re.IGNORECASE)
+    RSET_MATCHER = re.compile(br'^RSET[ \t]*$', flags=re.IGNORECASE)
+    DATA_RESPONSE_MATCHER = re.compile(br'^354(?:[ \t\r-]|$)')
+    HEADER_END_MATCHER = re.compile(br'\n\r?\n')
+
+    def __init__(self, proxy_type):
+        self.proxy_type = proxy_type
+        self.authentication_response_pending = True  # the first server->client chunk is the authentication result
+        self.client_line = b''  # incomplete command/response lines (only used for parsing; logging is per chunk)
+        self.server_line = b''
+        self.message_size = None  # number of content bytes received for the current message; None = no message
+        self.headers = b''
+        self.headers_complete = False
+        self.data_content = False  # DATA: receiving content (i.e., after a 354 response) until the terminator
+        self.data_tail = b''  # DATA: the last few bytes received, as the terminator may be split across chunks
+        self.bdat_remaining = 0  # BDAT: payload bytes of the current chunk still to be received
+        self.bdat_last = False
+
+    @staticmethod
+    def removed_data_entry(source, byte_data):
+        return '[ %s data removed from proxy log: %d bytes ]' % (source, len(byte_data))
+
+    def client_data(self, byte_data):
+        if not byte_data:
+            return []
+        if self.proxy_type != 'SMTP':
+            return [ContentRedactor.removed_data_entry('Client', byte_data)]
+
+        entries = []
+        command_start = 0  # start of the current run of (non-content) bytes, which are logged unchanged
+        position = 0
+        while position < len(byte_data):
+            if self.data_content:
+                content_end = self._receive_data_content(byte_data[position:])
+                position = command_start = len(byte_data) if content_end is None else position + content_end
+                if content_end is not None:
+                    entries.append(self._end_message())
+
+            elif self.bdat_remaining:
+                content_end = position + min(self.bdat_remaining, len(byte_data) - position)
+                self._receive_content(byte_data[position:content_end])
+                self.bdat_remaining -= content_end - position
+                position = command_start = content_end
+                if not self.bdat_remaining and self.bdat_last:
+                    entries.append(self._end_message())
+
+            else:
+                line_end = byte_data.find(b'\n', position)
+                if line_end == -1:
+                    self.client_line = self._append_line(self.client_line, byte_data[position:])
+                    break
+                line = self._append_line(self.client_line, byte_data[position:line_end]).rstrip(b'\r')
+                self.client_line = b''
+                position = line_end + 1
+
+                bdat_match = ContentRedactor.BDAT_MATCHER.match(line)
+                if bdat_match:
+                    entries.append(byte_data[command_start:position])  # any payload in this chunk follows the command
+                    command_start = position
+                    if self.message_size is None:
+                        self._start_message()
+                    self.bdat_remaining = int(bdat_match.group('size'))
+                    self.bdat_last = bool(bdat_match.group('last'))
+                    if not self.bdat_remaining and self.bdat_last:
+                        entries.append(self._end_message())
+                elif ContentRedactor.RSET_MATCHER.match(line):
+                    self._reset_message()
+
+        if command_start < len(byte_data):
+            entries.append(byte_data[command_start:])
+        return entries
+
+    def server_data(self, byte_data):
+        if not byte_data:
+            return []
+        authentication_response = self.authentication_response_pending
+        self.authentication_response_pending = False
+        if self.proxy_type != 'SMTP':
+            return [byte_data] if authentication_response else [ContentRedactor.removed_data_entry('Server', byte_data)]
+
+        # message content starts after a 354 response, which is only ever sent in reply to DATA (note that we do not
+        # rely on seeing the client's DATA command, so a rejected (or unrecognised) DATA command is not an issue)
+        lines = (self.server_line + byte_data).split(b'\n')
+        self.server_line = self._append_line(b'', lines.pop())
+        for line in lines:
+            if ContentRedactor.DATA_RESPONSE_MATCHER.match(line) and not self.data_content and not self.bdat_remaining:
+                self._start_message()
+                self.data_content = True
+                self.data_tail = b'\r\n'  # so that an empty message (i.e., just '.\r\n') is also recognised
+        return [byte_data]
+
+    def close(self):
+        if self.message_size is None:
+            return []
+        entry = '[ Message content removed from proxy log: %d bytes (incomplete) ]' % self.message_size
+        self._reset_message()
+        return [entry]
+
+    @staticmethod
+    def _append_line(line, byte_data):
+        line += byte_data
+        return line if len(line) <= ContentRedactor.MAX_LINE_BYTES else line[-ContentRedactor.MAX_LINE_BYTES:]
+
+    def _start_message(self):
+        self._reset_message()
+        self.message_size = 0
+
+    def _reset_message(self):
+        self.message_size = None
+        self.headers = b''
+        self.headers_complete = False
+        self.data_content = False
+        self.data_tail = b''
+        self.bdat_remaining = 0
+        self.bdat_last = False
+
+    def _receive_data_content(self, byte_data):
+        # returns the position in byte_data just after the terminator (or None if not found); the message size counts
+        # bytes as transferred (i.e., including any dot-stuffing), but excludes the terminator
+        tail_length = len(self.data_tail)
+        terminator_index = (self.data_tail + byte_data).find(ContentRedactor.DATA_TERMINATOR)
+        if terminator_index == -1:
+            self._receive_content(byte_data)
+            self.data_tail = (self.data_tail + byte_data)[1 - ContentRedactor.DATA_TERMINATOR_LENGTH:]
+            return None
+
+        content_end = terminator_index + ContentRedactor.DATA_TERMINATOR_LENGTH - tail_length
+        self._receive_content(byte_data[:max(0, terminator_index - tail_length)])
+        self.message_size = max(0, self.message_size + min(0, terminator_index - tail_length))
+        return content_end
+
+    def _receive_content(self, byte_data):
+        self.message_size += len(byte_data)
+        if self.headers_complete or not byte_data:
+            return
+
+        search_start = max(0, len(self.headers) - 1)  # (the search below is in the headers prefixed with b'\n')
+        self.headers += byte_data[:ContentRedactor.MAX_HEADER_BYTES - len(self.headers)]
+        header_end = ContentRedactor.HEADER_END_MATCHER.search(b'\n' + self.headers, search_start)
+        if header_end:
+            self.headers = self.headers[:header_end.start()]
+            self.headers_complete = True
+        elif len(self.headers) >= ContentRedactor.MAX_HEADER_BYTES:
+            self.headers = self.headers[:self.headers.rfind(b'\n') + 1]  # ignore any incomplete header line
+            self.headers_complete = True
+
+    def _end_message(self):
+        entry = '[ Message content removed from proxy log: %d bytes' % self.message_size
+        message_id = ContentRedactor._find_message_id(self.headers)
+        if message_id:
+            entry += '; Message-ID: %s' % message_id
+        self._reset_message()
+        return entry + ' ]'
+
+    @staticmethod
+    def _find_message_id(headers):
+        message_id = None
+        for line in re.split(br'\r?\n', headers):
+            if line[:1] in (b' ', b'\t'):  # a folded continuation of the previous header line
+                if message_id is not None:
+                    message_id += line
+            elif message_id is not None:
+                break
+            else:
+                name, separator, value = line.partition(b':')
+                if separator and name.strip().lower() == b'message-id':
+                    message_id = value
+        if message_id is None:
+            return None
+        message_id = re.sub(r'[\x00-\x1f\x7f]+', ' ', message_id.decode('utf-8', 'replace')).strip()
+        return message_id or None
+
+
 class OAuth2ClientConnection(SSLAsyncoreDispatcher):
     """The base client-side connection that is subclassed to handle IMAP/POP/SMTP client interaction (note that there
     is some protocol-specific code in here, but it is not essential, and only used to avoid logging credentials)"""
@@ -1551,6 +1735,7 @@ class OAuth2ClientConnection(SSLAsyncoreDispatcher):
         self.receive_buffer = b''
         self.discard_receive_buffer = False
         self.proxy_type = proxy_type
+        self.content_redactor = ContentRedactor(proxy_type) if REDACT_CONTENT else None  # used after authentication
         self.server_connection = None
         self.proxy_parent = proxy_parent
         self.local_address = proxy_parent.local_address
@@ -1580,13 +1765,18 @@ class OAuth2ClientConnection(SSLAsyncoreDispatcher):
 
         # client is established after server; this state should not happen unless already closing
         if not self.server_connection:
-            Log.debug(self.info_string(), 'Data received without server connection - ignoring and closing:', byte_data)
+            Log.debug(self.info_string(), 'Data received without server connection - ignoring and closing:',
+                      ContentRedactor.removed_data_entry('Client', byte_data) if REDACT_CONTENT else byte_data)
             self.close()
             return
 
         # we have already authenticated - nothing to do; just pass data directly to server
         if self.authenticated:
-            Log.debug(self.info_string(), '-->', byte_data)
+            if self.content_redactor:
+                for log_entry in self.content_redactor.client_data(byte_data):
+                    Log.debug(self.info_string(), '-->', log_entry)
+            else:
+                Log.debug(self.info_string(), '-->', byte_data)
             OAuth2ClientConnection.process_data(self, byte_data)
 
         # if not authenticated, buffer incoming data and process line-by-line (slightly more involved than the server
@@ -1639,8 +1829,18 @@ class OAuth2ClientConnection(SSLAsyncoreDispatcher):
             self.close()
 
     def send(self, byte_data):
-        Log.debug(self.info_string(), '<--', byte_data)
+        if self.authenticated and self.content_redactor:
+            for log_entry in self.content_redactor.server_data(byte_data):
+                Log.debug(self.info_string(), '<--', log_entry)
+        else:
+            Log.debug(self.info_string(), '<--', byte_data)
         return super().send(byte_data)
+
+    def log_incomplete_content(self):
+        # called before closing, as the account name is removed from info_string() once the server connection is gone
+        if self.content_redactor:
+            for log_entry in self.content_redactor.close():
+                Log.debug(self.info_string(), '-->', log_entry)
 
     def log_info(self, message, message_type='info'):
         # override to redirect error messages to our own log
@@ -1657,6 +1857,7 @@ class OAuth2ClientConnection(SSLAsyncoreDispatcher):
         self.close()
 
     def close(self):
+        self.log_incomplete_content()
         if self.server_connection:
             self.server_connection.client_connection = None
             with contextlib.suppress(AttributeError):
@@ -2117,7 +2318,8 @@ class OAuth2ServerConnection(SSLAsyncoreDispatcher):
 
         # data received before client is connected (or after client has disconnected) - ignore
         if not self.client_connection:
-            Log.debug(self.info_string(), 'Data received without client connection - ignoring:', byte_data)
+            Log.debug(self.info_string(), 'Data received without client connection - ignoring:',
+                      ContentRedactor.removed_data_entry('Server', byte_data) if REDACT_CONTENT else byte_data)
             return
 
         # we have already authenticated - nothing to do; just pass data directly to client, ignoring overridden method
@@ -2214,6 +2416,7 @@ class OAuth2ServerConnection(SSLAsyncoreDispatcher):
         self.awaiting_server = False
         self.server_addresses = []
         if self.client_connection:
+            self.client_connection.log_incomplete_content()
             self.client_connection.server_connection = None
             with contextlib.suppress(AttributeError):
                 self.client_connection.close()
@@ -2800,7 +3003,7 @@ class App:
     def __init__(self, args=None):
         # noinspection PyGlobalUndefined
         global prompt_toolkit
-        global CONFIG_FILE_PATH, CACHE_STORE, EXITING
+        global CONFIG_FILE_PATH, CACHE_STORE, EXITING, REDACT_CONTENT
         EXITING = False  # needed to allow restarting when imported from parent scripts (or an interpreter)
 
         parser = argparse.ArgumentParser(description='%s: transparently add OAuth 2.0 support to IMAP/POP/SMTP client '
@@ -2835,6 +3038,10 @@ class App:
         group_debug.add_argument('--debug', action='store_true',
                                  help='enable debug mode, sending all client<->proxy<->server communication to the '
                                       'proxy\'s log')
+        group_debug.add_argument('--redact-content', action='store_true',
+                                 help='when used with `--debug`, do not log message content: SMTP DATA/BDAT payloads '
+                                      'are replaced by their size and Message-ID, and IMAP/POP traffic after '
+                                      'authentication by its size')
         group_debug.add_argument('--version', action='version', version='%s %s' % (APP_NAME, __version__),
                                  help='show the proxy\'s version string and exit')
         group_debug.add_argument('-h', '--help', action='help', help='show this help message and exit')
@@ -2848,6 +3055,7 @@ class App:
             CONFIG_FILE_PATH = CACHE_STORE = self.args.config_file
         if self.args.cache_store:
             CACHE_STORE = self.args.cache_store
+        REDACT_CONTENT = self.args.redact_content
 
         self.proxies = []
         self.authorisation_requests = []
