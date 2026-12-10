@@ -141,6 +141,7 @@ If needed, debug mode can also be toggled at runtime by sending the signal `SIGU
 - `--redact-content` keeps message content out of the log in debug mode, while still logging protocol commands and responses.
 SMTP message content (`DATA` and `BDAT` payloads) is replaced by its size and `Message-ID`, and all IMAP/POP traffic after authentication is replaced by its size.
 This argument has no effect unless debug mode is enabled.
+Use `--redact-content-keep-subject` instead to also log each message's `Subject` header (as sent, without decoding).
 
 ### Advanced configuration<a id="advanced-configuration"></a>
 The [example configuration file](https://github.com/simonrob/email-oauth2-proxy/blob/main/emailproxy.config) contains further documentation for many additional features of the proxy, including catch-all (wildcard) accounts, locally-encrypted connections, advanced OAuth 2.0 flows, integration with a secrets manager and more.

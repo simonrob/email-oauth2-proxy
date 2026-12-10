@@ -174,6 +174,7 @@ APP_ICON = b'''eNp1Uc9rE0EUfjM7u1nyq0m72aQxpnbTbFq0TbJNNkGkNpVKb2mxtgjWsqRJU+jaQ
 CENSOR_CREDENTIALS = True
 CENSOR_MESSAGE = b'[[ Credentials removed from proxy log ]]'  # replaces actual credentials; must be a byte-type string
 REDACT_CONTENT = False  # set by `--redact-content`: log message sizes rather than message content (see ContentRedactor)
+REDACT_KEEP_SUBJECT = False  # set by `--redact-content-keep-subject`: also log each redacted message's Subject header
 
 FROZEN_PACKAGE = getattr(sys, 'frozen', False) or '__compiled__' in globals()  # for pyinstaller/nuitka etc
 script_path = sys.executable if FROZEN_PACKAGE else str(os.path.realpath(__file__))
@@ -1550,7 +1551,8 @@ class ContentRedactor:
 
     DATA_TERMINATOR = b'\r\n.\r\n'
     DATA_TERMINATOR_LENGTH = len(DATA_TERMINATOR)
-    MAX_HEADER_BYTES = 65536  # how much of a message's header section to search for its Message-ID
+    MAX_HEADER_BYTES = 65536  # how much of a message's header section to search for its Message-ID (and Subject)
+    MAX_SUBJECT_LENGTH = 1000  # longer Subject headers are shortened in the log (`--redact-content-keep-subject`)
     MAX_LINE_BYTES = 4096  # longer lines cannot be commands or responses that we need to recognise
     BDAT_MATCHER = re.compile(br'^BDAT[ \t]+(?P<size>\d+)(?P<last>[ \t]+LAST)?[ \t]*$', flags=re.IGNORECASE)
     RSET_MATCHER = re.compile(br'^RSET[ \t]*$', flags=re.IGNORECASE)
@@ -1700,29 +1702,35 @@ class ContentRedactor:
 
     def _end_message(self):
         entry = '[ Message content removed from proxy log: %d bytes' % self.message_size
-        message_id = ContentRedactor._find_message_id(self.headers)
+        message_id = ContentRedactor._find_header(self.headers, b'message-id')
         if message_id:
             entry += '; Message-ID: %s' % message_id
+        if REDACT_KEEP_SUBJECT:
+            subject = ContentRedactor._find_header(self.headers, b'subject')
+            if subject:
+                if len(subject) > ContentRedactor.MAX_SUBJECT_LENGTH:
+                    subject = subject[:ContentRedactor.MAX_SUBJECT_LENGTH] + '...'
+                entry += '; Subject: %s' % subject  # as sent (RFC 2047 encoded words are not decoded)
         self._reset_message()
         return entry + ' ]'
 
     @staticmethod
-    def _find_message_id(headers):
-        message_id = None
+    def _find_header(headers, header_name):
+        header_value = None
         for line in re.split(br'\r?\n', headers):
             if line[:1] in (b' ', b'\t'):  # a folded continuation of the previous header line
-                if message_id is not None:
-                    message_id += line
-            elif message_id is not None:
+                if header_value is not None:
+                    header_value += line
+            elif header_value is not None:
                 break
             else:
                 name, separator, value = line.partition(b':')
-                if separator and name.strip().lower() == b'message-id':
-                    message_id = value
-        if message_id is None:
+                if separator and name.strip().lower() == header_name:
+                    header_value = value
+        if header_value is None:
             return None
-        message_id = re.sub(r'[\x00-\x1f\x7f]+', ' ', message_id.decode('utf-8', 'replace')).strip()
-        return message_id or None
+        header_value = re.sub(r'[\x00-\x1f\x7f]+', ' ', header_value.decode('utf-8', 'replace')).strip()
+        return header_value or None
 
 
 class OAuth2ClientConnection(SSLAsyncoreDispatcher):
@@ -3003,7 +3011,7 @@ class App:
     def __init__(self, args=None):
         # noinspection PyGlobalUndefined
         global prompt_toolkit
-        global CONFIG_FILE_PATH, CACHE_STORE, EXITING, REDACT_CONTENT
+        global CONFIG_FILE_PATH, CACHE_STORE, EXITING, REDACT_CONTENT, REDACT_KEEP_SUBJECT
         EXITING = False  # needed to allow restarting when imported from parent scripts (or an interpreter)
 
         parser = argparse.ArgumentParser(description='%s: transparently add OAuth 2.0 support to IMAP/POP/SMTP client '
@@ -3042,6 +3050,9 @@ class App:
                                  help='when used with `--debug`, do not log message content: SMTP DATA/BDAT payloads '
                                       'are replaced by their size and Message-ID, and IMAP/POP traffic after '
                                       'authentication by its size')
+        group_debug.add_argument('--redact-content-keep-subject', action='store_true',
+                                 help='like `--redact-content`, but also log the Subject header of each message (as '
+                                      'sent, without decoding)')
         group_debug.add_argument('--version', action='version', version='%s %s' % (APP_NAME, __version__),
                                  help='show the proxy\'s version string and exit')
         group_debug.add_argument('-h', '--help', action='help', help='show this help message and exit')
@@ -3055,7 +3066,8 @@ class App:
             CONFIG_FILE_PATH = CACHE_STORE = self.args.config_file
         if self.args.cache_store:
             CACHE_STORE = self.args.cache_store
-        REDACT_CONTENT = self.args.redact_content
+        REDACT_CONTENT = self.args.redact_content or self.args.redact_content_keep_subject
+        REDACT_KEEP_SUBJECT = self.args.redact_content_keep_subject
 
         self.proxies = []
         self.authorisation_requests = []
