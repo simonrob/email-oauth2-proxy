@@ -138,6 +138,11 @@ This option overrides the proxy's default behaviour, which varies by platform (s
 This argument is identical to enabling debug mode from the proxy's menu bar icon.
 If needed, debug mode can also be toggled at runtime by sending the signal `SIGUSR1` (e.g.: `pkill -SIGUSR1 -f emailproxy`).
 
+- `--redact-content` keeps message content out of the log in debug mode, while still logging protocol commands and responses.
+SMTP message content (`DATA` and `BDAT` payloads) is replaced by its size and `Message-ID`, and all IMAP/POP traffic after authentication is replaced by its size.
+This argument has no effect unless debug mode is enabled.
+Use `--redact-content-keep-subject` instead to also log each message's `Subject` header (as sent, without decoding).
+
 ### Advanced configuration<a id="advanced-configuration"></a>
 The [example configuration file](https://github.com/simonrob/email-oauth2-proxy/blob/main/emailproxy.config) contains further documentation for many additional features of the proxy, including catch-all (wildcard) accounts, locally-encrypted connections, advanced OAuth 2.0 flows, integration with a secrets manager and more.
 
@@ -180,7 +185,7 @@ It is also possible to run the proxy as a service (e.g., via `systemctl`) – se
 
 ## Troubleshooting<a id="troubleshooting"></a>
 If you encounter problems using the proxy, enabling `Debug mode` from the menu or passing `--debug` as a command line argument will print all client–proxy–server communication to your system log to help identify the issue.
-This will include all commands to and responses from the server (and also as a result the content of your email messages).
+This will include all commands to and responses from the server (and also as a result the content of your email messages – use the `--redact-content` option to avoid this).
 
 On macOS this can be viewed using Console.app or `log stream --predicate 'subsystem == "ac.robinson.email-oauth2-proxy"' --level=debug`.
 On Windows a file `emailproxy.log` will be created in the same location as the proxy (see also the `--log-file` option).
