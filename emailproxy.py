@@ -936,6 +936,7 @@ class OAuth2Helper:
                                                                         auth_result, oauth2_scope, oauth2_resource,
                                                                         oauth2_flow, username, password, code_verifier)
 
+                config = AppConfig.get()  # the config may have been reloaded while waiting for authorisation
                 if AppConfig.get_global('encrypt_client_secret_on_first_use', fallback=False) and client_secret:
                     # note: we save to the `username` entry even if `user_domain` exists, avoiding the risk of conflicts
                     # when using `encrypt_client_secret_on_first_use` with the `allow_catch_all_accounts` option
