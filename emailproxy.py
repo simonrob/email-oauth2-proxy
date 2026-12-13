@@ -6,7 +6,7 @@
 __author__ = 'Simon Robinson'
 __copyright__ = 'Copyright (c) 2026 Simon Robinson'
 __license__ = 'Apache 2.0'
-__package_version__ = '2026.11.19'  # for pyproject.toml usage only - needs to be ast.literal_eval() compatible
+__package_version__ = '2026.12.13'  # for pyproject.toml usage only - needs to be ast.literal_eval() compatible
 __version__ = '-'.join('%02d' % int(part) for part in __package_version__.split('.'))  # ISO 8601 (YYYY-MM-DD)
 
 import abc
@@ -138,6 +138,7 @@ if sys.platform == 'darwin':
         # PyUnresolvedReferences; see: youtrack.jetbrains.com/issue/PY-11963 (same for others with this suppression)
         # noinspection PyPackageRequirements,PyUnresolvedReferences
         import PyObjCTools.MachSignals  # SIGTERM handling (only needed in GUI mode; `signal` is sufficient otherwise)
+        import PyObjCTools.AppHelper  # to dispatch menu bar icon updates to the main thread (required on macOS 27+)
     except ImportError as gui_requirement_import_error:
         MISSING_GUI_REQUIREMENTS.append(gui_requirement_import_error)
 
@@ -2750,6 +2751,38 @@ if sys.platform == 'darwin':
 
             super()._mark_ready()
 
+        # pystray calls these from its setup thread, but macOS 27+ enforces that NSStatusItem changes happen on the main
+        # thread (otherwise the process is terminated with SIGTRAP) - here we dispatch them to the main thread instead
+        @staticmethod
+        def _on_main_thread(function, *args):
+            if AppKit.NSThread.isMainThread():
+                function(*args)
+            else:
+                PyObjCTools.AppHelper.callAfter(function, *args)
+
+        def _update_menu(self):
+            self._on_main_thread(super()._update_menu)
+
+        def _show(self):
+            self._on_main_thread(super()._show)
+
+        def _hide(self):
+            self._on_main_thread(super()._hide)
+
+        def _update_icon(self):
+            self._on_main_thread(super()._update_icon)
+
+        def _update_title(self):
+            self._on_main_thread(super()._update_title)
+
+        def _stop(self):
+            self._on_main_thread(self._stop_on_main_thread)  # App.exit() can be called from the setup thread
+
+        def _stop_on_main_thread(self):
+            # work around a pystray issue with removing the status bar icon when started from a parent script
+            self._status_item.button().setImage_(None)
+            super()._stop()
+
         # noinspection PyUnresolvedReferences
         class MenuDelegate(AppKit.NSObject):
             # noinspection PyMethodMayBeStatic,PyProtectedMember,PyPep8Naming
@@ -3439,20 +3472,7 @@ class App:
     def notify(self, title, text):
         if self.icon:
             if sys.platform == 'darwin':  # prefer native notifications over the osascript approach
-                user_notification = AppKit.NSUserNotification.alloc().init()
-                user_notification.setTitle_(title)
-                user_notification.setInformativeText_(text)
-                notification_centre = AppKit.NSUserNotificationCenter.defaultUserNotificationCenter()
-
-                # noinspection PyBroadException
-                try:
-                    notification_centre.setDelegate_(self.macos_user_notification_centre_delegate)
-                    notification_centre.deliverNotification_(user_notification)
-                except Exception:
-                    for replacement in (('\\', r'\\'), ('"', r'\"')):  # osascript approach requires sanitisation
-                        text = text.replace(*replacement)
-                        title = title.replace(*replacement)
-                    subprocess.call(['osascript', '-e', 'display notification "%s" with title "%s"' % (text, title)])
+                self.icon._on_main_thread(self.macos_notify, title, text)  # main thread for macOS 27+ compatibility
 
             elif self.icon.HAS_NOTIFICATION:
                 self.icon.remove_notification()
@@ -3461,6 +3481,23 @@ class App:
             Log.info(text)  # duplicate to log for, e.g., local server auth mode when GUI is present
         else:
             Log.info(text)
+
+    # noinspection PyUnresolvedReferences
+    def macos_notify(self, title, text):
+        user_notification = AppKit.NSUserNotification.alloc().init()
+        user_notification.setTitle_(title)
+        user_notification.setInformativeText_(text)
+        notification_centre = AppKit.NSUserNotificationCenter.defaultUserNotificationCenter()
+
+        # noinspection PyBroadException
+        try:
+            notification_centre.setDelegate_(self.macos_user_notification_centre_delegate)
+            notification_centre.deliverNotification_(user_notification)
+        except Exception:
+            for replacement in (('\\', r'\\'), ('"', r'\"')):  # osascript approach requires sanitisation
+                text = text.replace(*replacement)
+                title = title.replace(*replacement)
+            subprocess.call(['osascript', '-e', 'display notification "%s" with title "%s"' % (text, title)])
 
     def stop_servers(self):
         global RESPONSE_QUEUE
@@ -3733,8 +3770,8 @@ class App:
         if sys.platform == 'darwin' and self.args.gui and hasattr(self, 'macos_reachability_target'):
             # noinspection PyUnresolvedReferences
             SystemConfiguration.SCNetworkReachabilityUnscheduleFromRunLoop(self.macos_reachability_target,
-                                                                           SystemConfiguration.CFRunLoopGetCurrent(),
-                                                                           SystemConfiguration.kCFRunLoopDefaultMode)
+                                                                           SystemConfiguration.CFRunLoopGetMain(),
+                                                                           SystemConfiguration.kCFRunLoopCommonModes)
 
         REQUEST_QUEUE.put(QUEUE_SENTINEL)
         RESPONSE_QUEUE.put(QUEUE_SENTINEL)
@@ -3750,10 +3787,6 @@ class App:
                 proxy.stop()
 
         if icon:
-            # work around a pystray issue with removing the macOS status bar icon when started from a parent script
-            if sys.platform == 'darwin':
-                # noinspection PyProtectedMember
-                icon._status_item.button().setImage_(None)
             icon.stop()
 
         # for the 'Start at login' option we need a callback to restart the script the first time this preference is
